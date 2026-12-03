@@ -1,9 +1,46 @@
 import http from 'http';
 import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 
-const PORT = 8000;
-const baseState = JSON.parse(fs.readFileSync('d:/miniproject/snapshot_schema.json', 'utf8'));
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PORT = Number(process.env.PORT) || 8000;
+const baseState = JSON.parse(fs.readFileSync(path.join(__dirname, 'snapshot_schema.json'), 'utf8'));
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+};
+
+function resolveStaticFile(reqUrl) {
+  const cleanPath = decodeURIComponent(reqUrl.split('?')[0]);
+  const rel = cleanPath === '/' ? 'index.html' : cleanPath.replace(/^\/+/, '');
+  const roots = [
+    path.join(__dirname, 'dist'),
+    path.join(__dirname, 'public'),
+    __dirname,
+  ];
+  for (const root of roots) {
+    const candidate = path.resolve(root, rel);
+    if (!candidate.startsWith(path.resolve(root))) continue;
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return candidate;
+    }
+  }
+  const distIndex = path.join(__dirname, 'dist', 'index.html');
+  if (fs.existsSync(distIndex)) return distIndex;
+  const rootIndex = path.join(__dirname, 'index.html');
+  return fs.existsSync(rootIndex) ? rootIndex : null;
+}
 
 // ============================================================================
 // MATHEMATICAL & REINFORCEMENT LEARNING HELPERS (RMAB + BAYESIAN + SHANNON)
@@ -799,6 +836,20 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, result);
   }
 
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    const filePath = resolveStaticFile(req.url);
+    if (filePath) {
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+      if (req.method === 'HEAD') {
+        res.end();
+      } else {
+        fs.createReadStream(filePath).pipe(res);
+      }
+      return;
+    }
+  }
+
   res.writeHead(404);
   res.end('Not found');
 });
@@ -856,6 +907,6 @@ wss.on('connection', ws => {
   });
 });
 
-server.listen(PORT, () => {
-  console.log(`COGNISCAN-EW Reinforcement Learning Backend running at http://localhost:${PORT}`);
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`COGNISCAN-EW Reinforcement Learning Backend running at http://0.0.0.0:${PORT}`);
 });
