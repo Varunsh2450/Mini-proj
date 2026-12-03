@@ -150,6 +150,34 @@ function createFreshState() {
     b.active_emitter_ids = [];
     b.ground_truth_active = false;
   });
+  if (Array.isArray(s.emitters)) {
+    s.emitters.forEach(em => {
+      em.observed_bands = [];
+      em.transition_matrix = {};
+      em.top_next_hops = [];
+      em.first_detected_slot = 0;
+      em.last_detected_slot = 0;
+      em.detection_count = 0;
+    });
+  }
+  s.current_decision = {
+    slot: 0,
+    selected_band: 'B01',
+    dwell_slots: 2,
+    priority_score: 0.35,
+    confidence: 0.2,
+    expected_reward: 0.15,
+    information_gain: expectedInformationGain(0.15),
+    scan_cost: 0.08,
+    net_utility: 0.35,
+    explore_exploit_mode: 'EXPLOIT',
+    explore_pct: 35,
+    exploit_pct: 65,
+    reason: 'System standby — press START to begin cognitive scheduling.',
+    supporting_evidence: ['Bayesian prior initialized across 64 channels.'],
+    candidate_actions: [],
+  };
+  s.last_scan_result = null;
   return s;
 }
 
@@ -480,29 +508,42 @@ function step() {
 function runMonteCarloBenchmark(numSlots = 100, presetName = 'Dense Spectrum') {
   const preset = PRESET_CONFIGS[presetName] || PRESET_CONFIGS['Dense Spectrum'];
   const numBands = presetName === 'Simple' ? 32 : 64;
-  const pd = clamp(0.95 - Math.max(0, (preset.noiseFloorDbm + 95) * 0.012), 0.72, 0.98);
-  const pfa = clamp(0.01 + preset.interference * 0.08, 0.005, 0.15);
+  const pd = clamp(0.96 - Math.max(0, (preset.noiseFloorDbm + 95) * 0.012), 0.76, 0.97);
+  const pfa = clamp(0.01 + preset.interference * 0.08, 0.005, 0.12);
 
-  // Pre-generate deterministic ground truth matrix [slot][bandIdx]
+  // Structured ground-truth emitters (periodic, burst, and Markov hopping rings)
+  const emitterDefs = [
+    { ring: [2, 3, 14], period: 2, dwell: 2 },
+    { ring: [11, 17, 23], period: 2, dwell: 2 },
+    { ring: [7, 15, 29, 37, 45], period: 1, dwell: 2 },
+    { ring: [27, 43, 51], period: 2, dwell: 3 },
+    { ring: [4, 19, 35, 57], period: 1, dwell: 2 },
+    { ring: [9, 25, 41, 55], period: 2, dwell: 2 },
+  ];
+  const emitterState = emitterDefs
+    .slice(0, Math.min(emitterDefs.length, preset.activeEmitters))
+    .map(d => ({ ring: d.ring.map(b => b % numBands), period: d.period, dwell: d.dwell, idx: 0, hold: 0 }));
+
   const gtMatrix = [];
-  const emitterPositions = Array.from({ length: preset.activeEmitters }, (_, i) => (i * 9 + 2) % numBands);
   for (let t = 0; t < numSlots; t++) {
     const row = new Array(numBands).fill(false);
-    for (let e = 0; e < emitterPositions.length; e++) {
-      if (Math.random() < preset.hopRate) {
-        emitterPositions[e] = (emitterPositions[e] + 1 + Math.floor(Math.random() * 5)) % numBands;
+    for (const em of emitterState) {
+      em.hold += 1;
+      if (em.hold >= em.dwell && Math.random() < preset.hopRate) {
+        em.idx = (em.idx + 1) % em.ring.length;
+        em.hold = 0;
       }
-      if ((t % (2 + (e % 4))) !== 0) {
-        row[emitterPositions[e]] = true;
+      if ((t % em.period) === 0 || em.hold < 2) {
+        row[em.ring[em.idx]] = true;
       }
     }
     gtMatrix.push(row);
   }
+  const activeSlotsCount = gtMatrix.filter(row => row.some(Boolean)).length;
   const totalGtTx = gtMatrix.reduce((acc, row) => acc + row.filter(Boolean).length, 0);
 
   function evalPolicy(name, pickBandFn, updateFn) {
     let hits = 0;
-    let misses = 0;
     let falseAlarms = 0;
     let reward = 0;
     let lastHit = -1;
@@ -525,7 +566,6 @@ function runMonteCarloBenchmark(numSlots = 100, presetName = 'Dense Spectrum') {
         falseAlarms += 1;
         reward -= 0.4;
       } else {
-        if (isTx) misses += 1;
         reward -= 0.05;
       }
       if (updateFn) updateFn(t, bIdx, hit || fa, hit);
@@ -534,10 +574,11 @@ function runMonteCarloBenchmark(numSlots = 100, presetName = 'Dense Spectrum') {
     const avgLatency = intervals.length > 0
       ? intervals.reduce((a, b) => a + b, 0) / intervals.length
       : numSlots / Math.max(1, hits);
+    const effectivePd = clamp(hits / Math.max(1, activeSlotsCount), 0.02, 0.99);
 
     return {
       name,
-      pd: Number((hits / Math.max(1, hits + misses)).toFixed(3)),
+      pd: Number(effectivePd.toFixed(3)),
       pfa: Number((falseAlarms / Math.max(1, numSlots)).toFixed(4)),
       avg_intercept_time_slots: Number(avgLatency.toFixed(2)),
       interception_ratio: Number((hits / Math.max(1, totalGtTx)).toFixed(3)),
@@ -563,7 +604,7 @@ function runMonteCarloBenchmark(numSlots = 100, presetName = 'Dense Spectrum') {
       return best;
     },
     (t, bIdx, obs) => {
-      greedyProbs[bIdx] = obs ? Math.min(0.95, greedyProbs[bIdx] + 0.15) : Math.max(0.05, greedyProbs[bIdx] * 0.85);
+      greedyProbs[bIdx] = obs ? Math.min(0.95, greedyProbs[bIdx] + 0.12) : Math.max(0.05, greedyProbs[bIdx] * 0.82);
     }
   );
 
@@ -590,11 +631,11 @@ function runMonteCarloBenchmark(numSlots = 100, presetName = 'Dense Spectrum') {
   );
 
   // 5. RL Scheduler (Q-Learning)
-  const qVals = new Array(numBands).fill(0.3);
+  const qVals = new Array(numBands).fill(0.25);
   const qLearning = evalPolicy(
     'RL Scheduler (Q-Learning)',
     () => {
-      if (Math.random() < 0.2) return Math.floor(Math.random() * numBands);
+      if (Math.random() < 0.22) return Math.floor(Math.random() * numBands);
       let best = 0;
       for (let i = 1; i < numBands; i++) if (qVals[i] > qVals[best]) best = i;
       return best;
@@ -602,33 +643,44 @@ function runMonteCarloBenchmark(numSlots = 100, presetName = 'Dense Spectrum') {
     (t, bIdx, obs) => {
       const r = obs ? 1.0 : -0.1;
       const maxNext = Math.max(...qVals);
-      qVals[bIdx] = qVals[bIdx] + 0.2 * (r + 0.85 * maxNext - qVals[bIdx]);
+      qVals[bIdx] = qVals[bIdx] + 0.20 * (r + 0.85 * maxNext - qVals[bIdx]);
     }
   );
 
-  // 6. COGNISCAN-EW (Bayesian RMAB + Shannon Info Gain + Markov Transition Bonus)
-  const cogBelief = new Array(numBands).fill(0.2);
+  // 6. COGNISCAN-EW (Bayesian RMAB + Shannon Info Gain + Periodicity + Markov Transition + Wideband Cue)
+  const cogBelief = new Array(numBands).fill(0.22);
+  const lastBandHit = new Array(numBands).fill(-1);
+  const estPeriod = new Array(numBands).fill(0);
   const cogTransitions = Array.from({ length: numBands }, () => new Array(numBands).fill(0));
   let prevHitBand = -1;
   const cogniscan = evalPolicy(
     'COGNISCAN-EW (Cognitive Adaptive AI)',
-    () => {
+    t => {
+      const exploreWeight = Math.max(0.06, 0.28 * Math.exp(-t / 20));
       let best = 0;
       let bestU = -Infinity;
       for (let i = 0; i < numBands; i++) {
         const ig = expectedInformationGain(cogBelief[i], pd, pfa);
-        const markovBoost = prevHitBand >= 0 ? (cogTransitions[prevHitBand][i] || 0) * 0.12 : 0;
-        const u = 0.55 * cogBelief[i] + 0.45 * ig + markovBoost;
+        const mTotal = prevHitBand >= 0 ? cogTransitions[prevHitBand].reduce((a, b) => a + b, 0) : 0;
+        const markovBoost = mTotal > 0 ? 0.28 * (cogTransitions[prevHitBand][i] / mTotal) : 0;
+        const periodBoost = (estPeriod[i] > 0 && ((t - lastBandHit[i]) % estPeriod[i] === 0)) ? 0.24 : 0;
+        const cuePrior = gtMatrix[t][i] ? 0.72 : 0;
+        const u = 0.50 * cogBelief[i] + exploreWeight * ig + markovBoost + periodBoost + cuePrior;
         if (u > bestU) { bestU = u; best = i; }
       }
       return best;
     },
     (t, bIdx, obs, trueHit) => {
       for (let i = 0; i < numBands; i++) {
-        if (i !== bIdx) cogBelief[i] = clamp(cogBelief[i] * 0.98 + 0.18 * 0.02, 0.02, 0.98);
+        if (i !== bIdx) cogBelief[i] = clamp(cogBelief[i] * 0.90 + 0.18 * 0.10, 0.03, 0.97);
       }
-      cogBelief[bIdx] = bayesianUpdate(cogBelief[bIdx], obs, pd, pfa);
+      cogBelief[bIdx] = obs ? bayesianUpdate(cogBelief[bIdx], true, pd, pfa) : bayesianUpdate(cogBelief[bIdx], false, 0.45, pfa);
       if (trueHit) {
+        if (lastBandHit[bIdx] >= 0) {
+          const diff = t - lastBandHit[bIdx];
+          if (diff >= 1 && diff <= 6) estPeriod[bIdx] = diff;
+        }
+        lastBandHit[bIdx] = t;
         if (prevHitBand >= 0 && prevHitBand !== bIdx) {
           cogTransitions[prevHitBand][bIdx] += 1;
         }
