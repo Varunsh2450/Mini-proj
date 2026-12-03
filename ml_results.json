@@ -1,0 +1,81 @@
+{
+  "comparison": [
+    {
+      "Model": "Logistic Regression",
+      "Accuracy": "99.38%",
+      "Precision": "99.38%",
+      "Recall": "99.38%",
+      "F1-Score": "99.37%",
+      "_acc_num": 0.99375
+    },
+    {
+      "Model": "Random Forest",
+      "Accuracy": "100.00%",
+      "Precision": "100.00%",
+      "Recall": "100.00%",
+      "F1-Score": "100.00%",
+      "_acc_num": 1.0
+    },
+    {
+      "Model": "XGBoost",
+      "Accuracy": "100.00%",
+      "Precision": "100.00%",
+      "Recall": "100.00%",
+      "F1-Score": "100.00%",
+      "_acc_num": 1.0
+    }
+  ],
+  "feature_importance": {
+    "bandwidth_khz": 0.34366613790269185,
+    "pulse_width_us": 0.2386449387978033,
+    "duty_cycle_pct": 0.20239696952159122,
+    "rssi_dbm": 0.1119416744528428,
+    "frequency_mhz": 0.06780037480691797,
+    "snr_db": 0.03554990451815284
+  },
+  "classes": [
+    "Civilian Telecom",
+    "Aviation Radar",
+    "Military Radar",
+    "Hostile Jammer"
+  ],
+  "confusion_matrix_rf": [
+    [
+      120,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      120,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      120,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      120
+    ]
+  ],
+  "dataset_summary": {
+    "total_samples": 2400,
+    "train_samples": 1920,
+    "test_samples": 480,
+    "features": [
+      "frequency_mhz",
+      "bandwidth_khz",
+      "snr_db",
+      "pulse_width_us",
+      "duty_cycle_pct",
+      "rssi_dbm"
+    ]
+  }
+}
