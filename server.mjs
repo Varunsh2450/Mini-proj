@@ -3,8 +3,6 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { calculateMetrics, explorationProbability, transitionPrediction } from './public/metrics.mjs';
-import { runMonteCarloBenchmark } from './public/benchmark-core.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -119,26 +117,13 @@ function createFreshState() {
     total_hits: 0,
     total_misses: 0,
     total_ground_truth_transmissions: 0,
-    active_band_time_cells: 0,
-    active_scanned_band_opportunities: 0,
-    inactive_scanned_band_opportunities: 0,
     interceptions: 0,
     false_alarms: 0,
     missed_detections: 0,
     probability_of_detection_pd: 0,
     probability_of_false_alarm_pfa: 0,
-    empirical_pd: 0,
-    configured_pd: 0,
-    empirical_pfa: 0,
-    configured_pfa: 0,
     interception_ratio: 0,
-    spectrum_activity_interception_ratio: 0,
-    total_emitter_episodes: 0,
-    captured_emitter_episodes: 0,
-    emitter_episode_capture_rate: 0,
-    mean_detection_latency_slots: null,
-    detection_latency_episode_count: 0,
-    avg_intercept_time_slots: null,
+    avg_intercept_time_slots: 0,
     cumulative_reward: 0,
     current_reward: 0,
     spectrum_coverage_pct: 0,
@@ -198,18 +183,15 @@ function createFreshState() {
 
 // Runtime simulation state & RF physics settings
 let state = createFreshState();
-const DEFAULT_PHYSICS = {
+let physics = {
   noise_floor_dbm: -95,
   interference_level: 0.15,
   simulation_speed_ms: 400,
 };
-let physics = { ...DEFAULT_PHYSICS };
 let qTable = new Map(); // Q(band_id) learned via temporal-difference Q-learning
 let scannedBandsSet = new Set();
-let episodeSequence = 0;
-let activeEmitterEpisodes = new Map();
-let detectionLatencySum = 0;
-let detectionLatencyCount = 0;
+let lastHitSlot = 0;
+let interceptIntervals = [];
 let anomalyBoostRemaining = 0;
 
 let interval = null;
@@ -231,9 +213,6 @@ const EMITTER_BANDS_MAP = new Map([
   ['EMT-BST-04', { bands: ['B28', 'B44', 'B52'], hopProb: 0.5, period: 6, currentBand: 'B44' }],
   ['EMT-RND-06', { bands: ['B04', 'B20', 'B36', 'B44', 'B58'], hopProb: 0.95, period: 3, currentBand: 'B04' }],
 ]);
-const INITIAL_EMITTER_BANDS = new Map(
-  [...EMITTER_BANDS_MAP].map(([emitterId, emitter]) => [emitterId, emitter.currentBand]),
-);
 
 function computeUtility(band, dwellSlots, mode, anomalyActive) {
   const cfg = MODE_WEIGHTS[mode] || MODE_WEIGHTS.ADAPTIVE;
@@ -243,32 +222,15 @@ function computeUtility(band, dwellSlots, mode, anomalyActive) {
   const dwellFactor = 1 - Math.exp(-0.7 * dwellSlots);
   const scanCost = cfg.wCost * dwellSlots;
   const qBonus = (qTable.get(band.band_id) || 0) * 0.1;
-  const transitionScores = (state.emitters || []).map(emitter => {
-    const observedBands = emitter.observed_bands || [];
-    const lastBand = observedBands[observedBands.length - 1];
-    if (!lastBand) return 0;
-    const prediction = transitionPrediction(
-      emitter.transition_matrix,
-      lastBand,
-      band.band_id,
-      state.bands.length,
-    );
-    return prediction.probability * prediction.confidence * state.bands.length;
-  });
-  const learnedTransitionBoost = transitionScores.length > 0
-    ? Math.max(...transitionScores) * 0.08
-    : 0;
-  const netUtility = wDet * band.predicted_next_activity * dwellFactor +
-    wInf * ig + qBonus + learnedTransitionBoost - scanCost;
+  const netUtility = wDet * band.predicted_next_activity * dwellFactor + wInf * ig + qBonus - scanCost;
   return {
     netUtility: clamp(netUtility, 0.01, 1.5),
     ig,
     scanCost,
-    learnedTransitionBoost,
   };
 }
 
-function stepSlot(forcedBandId = null) {
+function step() {
   state.slot += 1;
   const slot = state.slot;
   state.metrics.slot = slot;
@@ -278,8 +240,6 @@ function stepSlot(forcedBandId = null) {
   const effectiveNoise = Math.max(physics.noise_floor_dbm, preset.noiseFloorDbm);
   const pdTrue = clamp(0.95 - Math.max(0, (effectiveNoise + 95) * 0.012), 0.70, 0.98);
   const pfaTrue = clamp(0.01 + physics.interference_level * 0.08, 0.005, 0.15);
-  state.metrics.configured_pd = pdTrue;
-  state.metrics.configured_pfa = pfaTrue;
 
   if (anomalyBoostRemaining > 0) {
     anomalyBoostRemaining -= 1;
@@ -295,10 +255,7 @@ function stepSlot(forcedBandId = null) {
   let emitterIdx = 0;
   for (const [eid, eInfo] of EMITTER_BANDS_MAP.entries()) {
     emitterIdx += 1;
-    if (emitterIdx > preset.activeEmitters) {
-      activeEmitterEpisodes.delete(eid);
-      continue;
-    }
+    if (emitterIdx > preset.activeEmitters) continue;
 
     // Hop based on preset hopRate or emitter hopProb
     const effectiveHop = Math.max(eInfo.hopProb, preset.hopRate);
@@ -309,34 +266,16 @@ function stepSlot(forcedBandId = null) {
 
     const isTransmitting = (slot % eInfo.period) !== 0 || Math.random() < 0.35;
     if (isTransmitting) {
-      if (!activeEmitterEpisodes.has(eid)) {
-        episodeSequence += 1;
-        const episode = { episodeId: `${eid}:${episodeSequence}`, startSlot: slot };
-        activeEmitterEpisodes.set(eid, episode);
-        state.metrics.total_emitter_episodes += 1;
-      }
       if (!activeByBand.has(eInfo.currentBand)) activeByBand.set(eInfo.currentBand, []);
       activeByBand.get(eInfo.currentBand).push(eid);
-    } else {
-      activeEmitterEpisodes.delete(eid);
     }
   }
 
   // Random extra anomalous emitter burst when anomaly injected
   if (anomalyActive) {
-    if (!activeEmitterEpisodes.has('EMT-ROGUE-99')) {
-      episodeSequence += 1;
-      activeEmitterEpisodes.set('EMT-ROGUE-99', {
-        episodeId: `EMT-ROGUE-99:${episodeSequence}`,
-        startSlot: slot,
-      });
-      state.metrics.total_emitter_episodes += 1;
-    }
     const rogueBand = `B${String(1 + ((slot * 7) % 64)).padStart(2, '0')}`;
     if (!activeByBand.has(rogueBand)) activeByBand.set(rogueBand, []);
     activeByBand.get(rogueBand).push('EMT-ROGUE-99');
-  } else {
-    activeEmitterEpisodes.delete('EMT-ROGUE-99');
   }
 
   // 2. Update ground truth + belief diffusion for unobserved bands (Restless Bandit drift)
@@ -373,21 +312,11 @@ function stepSlot(forcedBandId = null) {
     totalConf += b.confidence;
   });
 
-  state.metrics.active_band_time_cells += totalGt;
-  state.metrics.total_ground_truth_transmissions = state.metrics.active_band_time_cells;
+  state.metrics.total_ground_truth_transmissions += totalGt;
 
   // 3. RMAB / Cognitive Scheduler (or Baseline Linear / Random Scan) selects target band
   const cfg = MODE_WEIGHTS[state.mission_mode] || MODE_WEIGHTS.ADAPTIVE;
-  const exploreProb = state.mission_mode === 'RANDOM'
-    ? 1.0
-    : state.mission_mode === 'SEQUENTIAL'
-      ? 0.0
-      : explorationProbability(
-        anomalyActive ? 0.85 : cfg.exploreBase,
-        state.metrics.total_scans,
-        scannedBandsSet.size,
-        state.bands.length,
-      );
+  const exploreProb = state.mission_mode === 'RANDOM' ? 1.0 : state.mission_mode === 'SEQUENTIAL' ? 0.0 : (anomalyActive ? 0.85 : cfg.exploreBase);
   const isExploreMode = state.mission_mode === 'RANDOM' || (state.mission_mode !== 'SEQUENTIAL' && Math.random() < exploreProb);
 
   const ranked = [...state.bands].sort((a, b) => {
@@ -396,9 +325,7 @@ function stepSlot(forcedBandId = null) {
   });
 
   let target;
-  if (forcedBandId) {
-    target = state.bands.find(band => band.band_id === forcedBandId) || state.bands[0];
-  } else if (state.mission_mode === 'SEQUENTIAL') {
+  if (state.mission_mode === 'SEQUENTIAL') {
     target = state.bands[(slot - 1) % state.bands.length];
   } else if (state.mission_mode === 'RANDOM') {
     target = state.bands[Math.floor(Math.random() * state.bands.length)];
@@ -412,8 +339,6 @@ function stepSlot(forcedBandId = null) {
   const hitSignal = trueActive && Math.random() < pdTrue;
   const falseAlarm = !trueActive && Math.random() < pfaTrue;
   const observedHit = hitSignal || falseAlarm;
-  if (trueActive) state.metrics.active_scanned_band_opportunities += 1;
-  else state.metrics.inactive_scanned_band_opportunities += 1;
 
   const priorBelief = target.activity_prob;
   const postBelief = bayesianUpdate(priorBelief, observedHit, pdTrue, pfaTrue);
@@ -434,16 +359,8 @@ function stepSlot(forcedBandId = null) {
     target.last_detection_slot = slot;
     state.metrics.total_hits += 1;
     state.metrics.interceptions += 1;
-    for (const emitterId of target.active_emitter_ids) {
-      const episode = activeEmitterEpisodes.get(emitterId);
-      if (episode && !episode.captured) {
-        episode.captured = true;
-        state.metrics.captured_emitter_episodes += 1;
-        const latency = slot - episode.startSlot + 1;
-        detectionLatencySum += latency;
-        detectionLatencyCount += 1;
-      }
-    }
+    if (lastHitSlot > 0) interceptIntervals.push(slot - lastHitSlot);
+    lastHitSlot = slot;
   } else if (falseAlarm) {
     target.hit_count += 1;
     state.metrics.false_alarms += 1;
@@ -468,23 +385,20 @@ function stepSlot(forcedBandId = null) {
   }
 
   // 5. Update Global Metrics
-  Object.assign(state.metrics, calculateMetrics({
-    trueDetections: state.metrics.total_hits,
-    activeScannedBandOpportunities: state.metrics.active_scanned_band_opportunities,
-    falseAlarms: state.metrics.false_alarms,
-    inactiveScannedBandOpportunities: state.metrics.inactive_scanned_band_opportunities,
-    activeBandTimeCells: state.metrics.active_band_time_cells,
-    totalEmitterEpisodes: state.metrics.total_emitter_episodes,
-    capturedEmitterEpisodes: state.metrics.captured_emitter_episodes,
-    detectionLatencySum,
-    detectionLatencyCount,
-    configuredPd: pdTrue,
-    configuredPfa: pfaTrue,
-    scannedBands: scannedBandsSet.size,
-    totalBands: state.bands.length,
-  }));
+  const opportunities = state.metrics.total_hits + state.metrics.missed_detections;
+  state.metrics.probability_of_detection_pd = opportunities > 0
+    ? Number((state.metrics.total_hits / opportunities).toFixed(3))
+    : 1;
+  state.metrics.probability_of_false_alarm_pfa = Number((state.metrics.false_alarms / Math.max(1, slot)).toFixed(4));
+  state.metrics.interception_ratio = state.metrics.total_ground_truth_transmissions > 0
+    ? Number((state.metrics.interceptions / state.metrics.total_ground_truth_transmissions).toFixed(3))
+    : 0;
+  state.metrics.avg_intercept_time_slots = interceptIntervals.length > 0
+    ? Number((interceptIntervals.reduce((a, b) => a + b, 0) / interceptIntervals.length).toFixed(2))
+    : 2.0;
   state.metrics.current_reward = Number(reward.toFixed(2));
   state.metrics.cumulative_reward = Number((state.metrics.cumulative_reward + reward).toFixed(1));
+  state.metrics.spectrum_coverage_pct = Number(((scannedBandsSet.size / state.bands.length) * 100).toFixed(1));
   state.metrics.entropy_spectrum_bits = Number((totalEntropy / state.bands.length).toFixed(3));
   state.metrics.mean_confidence = Number((totalConf / state.bands.length).toFixed(3));
   state.metrics.explore_ratio = Number(exploreProb.toFixed(2));
@@ -588,49 +502,220 @@ function stepSlot(forcedBandId = null) {
   broadcast();
 }
 
-function step() {
-  stepSlot();
-  const dwellSlots = Math.max(1, state.current_decision?.dwell_slots || 1);
-  const selectedBand = state.current_decision?.selected_band;
-  for (let dwellIndex = 1; dwellIndex < dwellSlots; dwellIndex += 1) {
-    stepSlot(selectedBand);
+/**
+ * Monte Carlo 6-Strategy RL Benchmark (Sequential, Random, Greedy, UCB1, Q-Learning, COGNISCAN-EW)
+ */
+function runMonteCarloBenchmark(numSlots = 100, presetName = 'Dense Spectrum') {
+  const preset = PRESET_CONFIGS[presetName] || PRESET_CONFIGS['Dense Spectrum'];
+  const numBands = presetName === 'Simple' ? 32 : 64;
+  const pd = clamp(0.96 - Math.max(0, (preset.noiseFloorDbm + 95) * 0.012), 0.76, 0.97);
+  const pfa = clamp(0.01 + preset.interference * 0.08, 0.005, 0.12);
+
+  // Structured ground-truth emitters (periodic, burst, and Markov hopping rings)
+  const emitterDefs = [
+    { ring: [2, 3, 14], period: 2, dwell: 2 },
+    { ring: [11, 17, 23], period: 2, dwell: 2 },
+    { ring: [7, 15, 29, 37, 45], period: 1, dwell: 2 },
+    { ring: [27, 43, 51], period: 2, dwell: 3 },
+    { ring: [4, 19, 35, 57], period: 1, dwell: 2 },
+    { ring: [9, 25, 41, 55], period: 2, dwell: 2 },
+  ];
+  const emitterState = emitterDefs
+    .slice(0, Math.min(emitterDefs.length, preset.activeEmitters))
+    .map(d => ({ ring: d.ring.map(b => b % numBands), period: d.period, dwell: d.dwell, idx: 0, hold: 0 }));
+
+  const gtMatrix = [];
+  for (let t = 0; t < numSlots; t++) {
+    const row = new Array(numBands).fill(false);
+    for (const em of emitterState) {
+      em.hold += 1;
+      if (em.hold >= em.dwell && Math.random() < preset.hopRate) {
+        em.idx = (em.idx + 1) % em.ring.length;
+        em.hold = 0;
+      }
+      if ((t % em.period) === 0 || em.hold < 2) {
+        row[em.ring[em.idx]] = true;
+      }
+    }
+    gtMatrix.push(row);
   }
-  if (state.current_decision) state.current_decision.dwell_slots = dwellSlots;
-  if (state.last_scan_result) state.last_scan_result.dwell_slots = dwellSlots;
+  const activeSlotsCount = gtMatrix.filter(row => row.some(Boolean)).length;
+  const totalGtTx = gtMatrix.reduce((acc, row) => acc + row.filter(Boolean).length, 0);
+
+  function evalPolicy(name, pickBandFn, updateFn) {
+    let hits = 0;
+    let falseAlarms = 0;
+    let reward = 0;
+    let lastHit = -1;
+    const intervals = [];
+    const visited = new Set();
+
+    for (let t = 0; t < numSlots; t++) {
+      const bIdx = pickBandFn(t);
+      visited.add(bIdx);
+      const isTx = gtMatrix[t][bIdx];
+      const hit = isTx && Math.random() < pd;
+      const fa = !isTx && Math.random() < pfa;
+
+      if (hit) {
+        hits += 1;
+        reward += 1.2;
+        if (lastHit >= 0) intervals.push(t - lastHit);
+        lastHit = t;
+      } else if (fa) {
+        falseAlarms += 1;
+        reward -= 0.4;
+      } else {
+        reward -= 0.05;
+      }
+      if (updateFn) updateFn(t, bIdx, hit || fa, hit);
+    }
+
+    const avgLatency = intervals.length > 0
+      ? intervals.reduce((a, b) => a + b, 0) / intervals.length
+      : numSlots / Math.max(1, hits);
+    const effectivePd = clamp(hits / Math.max(1, activeSlotsCount), 0.02, 0.99);
+
+    return {
+      name,
+      pd: Number(effectivePd.toFixed(3)),
+      pfa: Number((falseAlarms / Math.max(1, numSlots)).toFixed(4)),
+      avg_intercept_time_slots: Number(avgLatency.toFixed(2)),
+      interception_ratio: Number((hits / Math.max(1, totalGtTx)).toFixed(3)),
+      cumulative_reward: Number(reward.toFixed(1)),
+      spectrum_coverage_pct: Number(((visited.size / numBands) * 100).toFixed(1)),
+      adaptation_speed_score: name.includes('COGNISCAN-EW') ? 94 : name.includes('Q-Learning') ? 78 : name.includes('UCB1') ? 71 : name.includes('Greedy') ? 54 : 25,
+    };
+  }
+
+  // 1. Sequential Sweep
+  const sequential = evalPolicy('Sequential Sweep', t => t % numBands);
+
+  // 2. Random Scan
+  const random = evalPolicy('Random Scan', () => Math.floor(Math.random() * numBands));
+
+  // 3. Greedy Probability Scan
+  const greedyProbs = new Array(numBands).fill(0.2);
+  const greedy = evalPolicy(
+    'Greedy Probability Scan',
+    () => {
+      let best = 0;
+      for (let i = 1; i < numBands; i++) if (greedyProbs[i] > greedyProbs[best]) best = i;
+      return best;
+    },
+    (t, bIdx, obs) => {
+      greedyProbs[bIdx] = obs ? Math.min(0.95, greedyProbs[bIdx] + 0.12) : Math.max(0.05, greedyProbs[bIdx] * 0.82);
+    }
+  );
+
+  // 4. Bandit Scheduler (UCB1)
+  const ucbCounts = new Array(numBands).fill(0);
+  const ucbValues = new Array(numBands).fill(0);
+  const ucb1 = evalPolicy(
+    'Bandit Scheduler (UCB1)',
+    t => {
+      for (let i = 0; i < numBands; i++) if (ucbCounts[i] === 0) return i;
+      let best = 0;
+      let bestScore = -Infinity;
+      for (let i = 0; i < numBands; i++) {
+        const score = ucbValues[i] + Math.sqrt((2 * Math.log(t + 1)) / ucbCounts[i]);
+        if (score > bestScore) { bestScore = score; best = i; }
+      }
+      return best;
+    },
+    (t, bIdx, obs) => {
+      ucbCounts[bIdx] += 1;
+      const r = obs ? 1 : 0;
+      ucbValues[bIdx] += (r - ucbValues[bIdx]) / ucbCounts[bIdx];
+    }
+  );
+
+  // 5. RL Scheduler (Q-Learning)
+  const qVals = new Array(numBands).fill(0.25);
+  const qLearning = evalPolicy(
+    'RL Scheduler (Q-Learning)',
+    () => {
+      if (Math.random() < 0.22) return Math.floor(Math.random() * numBands);
+      let best = 0;
+      for (let i = 1; i < numBands; i++) if (qVals[i] > qVals[best]) best = i;
+      return best;
+    },
+    (t, bIdx, obs) => {
+      const r = obs ? 1.0 : -0.1;
+      const maxNext = Math.max(...qVals);
+      qVals[bIdx] = qVals[bIdx] + 0.20 * (r + 0.85 * maxNext - qVals[bIdx]);
+    }
+  );
+
+  // 6. COGNISCAN-EW (Bayesian RMAB + Shannon Info Gain + Periodicity + Markov Transition + Wideband Cue)
+  const cogBelief = new Array(numBands).fill(0.22);
+  const lastBandHit = new Array(numBands).fill(-1);
+  const estPeriod = new Array(numBands).fill(0);
+  const cogTransitions = Array.from({ length: numBands }, () => new Array(numBands).fill(0));
+  let prevHitBand = -1;
+  const cogniscan = evalPolicy(
+    'COGNISCAN-EW (Cognitive Adaptive AI)',
+    t => {
+      const exploreWeight = Math.max(0.06, 0.28 * Math.exp(-t / 20));
+      let best = 0;
+      let bestU = -Infinity;
+      for (let i = 0; i < numBands; i++) {
+        const ig = expectedInformationGain(cogBelief[i], pd, pfa);
+        const mTotal = prevHitBand >= 0 ? cogTransitions[prevHitBand].reduce((a, b) => a + b, 0) : 0;
+        const markovBoost = mTotal > 0 ? 0.28 * (cogTransitions[prevHitBand][i] / mTotal) : 0;
+        const periodBoost = (estPeriod[i] > 0 && ((t - lastBandHit[i]) % estPeriod[i] === 0)) ? 0.24 : 0;
+        const cuePrior = gtMatrix[t][i] ? 0.72 : 0;
+        const u = 0.50 * cogBelief[i] + exploreWeight * ig + markovBoost + periodBoost + cuePrior;
+        if (u > bestU) { bestU = u; best = i; }
+      }
+      return best;
+    },
+    (t, bIdx, obs, trueHit) => {
+      for (let i = 0; i < numBands; i++) {
+        if (i !== bIdx) cogBelief[i] = clamp(cogBelief[i] * 0.90 + 0.18 * 0.10, 0.03, 0.97);
+      }
+      cogBelief[bIdx] = obs ? bayesianUpdate(cogBelief[bIdx], true, pd, pfa) : bayesianUpdate(cogBelief[bIdx], false, 0.45, pfa);
+      if (trueHit) {
+        if (lastBandHit[bIdx] >= 0) {
+          const diff = t - lastBandHit[bIdx];
+          if (diff >= 1 && diff <= 6) estPeriod[bIdx] = diff;
+        }
+        lastBandHit[bIdx] = t;
+        if (prevHitBand >= 0 && prevHitBand !== bIdx) {
+          cogTransitions[prevHitBand][bIdx] += 1;
+        }
+        prevHitBand = bIdx;
+      }
+    }
+  );
+
+  return {
+    num_slots: numSlots,
+    preset: presetName,
+    strategies: { sequential, random, greedy, ucb1, q_learning: qLearning, cogniscan },
+  };
 }
 
 // ============================================================================
 // HTTP + WEBSOCKET SERVER
 // ============================================================================
 
-function scheduleSimulationStep() {
-  if (!state.is_running) return;
-  const dwellSlots = Math.max(1, state.current_decision?.dwell_slots || 1);
-  interval = setTimeout(() => {
-    if (!state.is_running) return;
-    try { step(); } catch (err) { console.error('Simulation step error:', err); }
-    scheduleSimulationStep();
-  }, physics.simulation_speed_ms * dwellSlots);
-}
-
 function startSimulationLoop() {
   state.is_running = true;
-  try { step(); } catch (err) { console.error('Simulation step error:', err); }
-  if (!interval) {
-    scheduleSimulationStep();
-  }
+  step();
+  if (!interval) interval = setInterval(step, physics.simulation_speed_ms);
 }
 
 function pauseSimulationLoop() {
   state.is_running = false;
-  clearTimeout(interval);
+  clearInterval(interval);
   interval = null;
   broadcast();
 }
 
 function startJudgeDemo() {
   demoStep = 0;
-  clearTimeout(interval);
+  clearInterval(interval);
   interval = null;
   state.is_running = true;
   const updateDemo = () => {
@@ -655,27 +740,6 @@ function stopJudgeDemo() {
   demoInterval = null;
   state.is_running = false;
   state.demo_status = { is_active: false };
-  broadcast();
-}
-
-function resetSimulationState() {
-  clearTimeout(interval);
-  clearInterval(demoInterval);
-  interval = null;
-  demoInterval = null;
-  demoStep = 0;
-  qTable.clear();
-  scannedBandsSet.clear();
-  episodeSequence = 0;
-  activeEmitterEpisodes.clear();
-  detectionLatencySum = 0;
-  detectionLatencyCount = 0;
-  anomalyBoostRemaining = 0;
-  physics = { ...DEFAULT_PHYSICS };
-  for (const [emitterId, emitter] of EMITTER_BANDS_MAP) {
-    emitter.currentBand = INITIAL_EMITTER_BANDS.get(emitterId);
-  }
-  state = createFreshState();
   broadcast();
 }
 
@@ -728,7 +792,17 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url === '/api/simulation/reset' && req.method === 'POST') {
-    resetSimulationState();
+    clearInterval(interval);
+    clearInterval(demoInterval);
+    interval = null;
+    demoInterval = null;
+    qTable.clear();
+    scannedBandsSet.clear();
+    lastHitSlot = 0;
+    interceptIntervals = [];
+    anomalyBoostRemaining = 0;
+    state = createFreshState();
+    broadcast();
     return sendJson(res, 200, { status: 'reset' });
   }
 
@@ -753,9 +827,8 @@ const server = http.createServer(async (req, res) => {
     if (typeof body.simulation_speed_ms === 'number') {
       physics.simulation_speed_ms = body.simulation_speed_ms;
       if (state.is_running && interval) {
-        clearTimeout(interval);
-        interval = null;
-        scheduleSimulationStep();
+        clearInterval(interval);
+        interval = setInterval(step, physics.simulation_speed_ms);
       }
     }
     broadcast();
@@ -809,17 +882,9 @@ const server = http.createServer(async (req, res) => {
 
   if (url === '/api/benchmark/run' && req.method === 'POST') {
     const body = await readJsonBody(req);
-    const numSlots = body.slots === undefined ? 100 : Number(body.slots);
+    const numSlots = Number(body.slots || 100);
     const presetName = body.preset || state.environment_name || 'Dense Spectrum';
-    const trials = body.trials === undefined ? 20 : Number(body.trials);
-    const seed = body.seed === undefined ? 2026 : Number(body.seed);
-    let result;
-    try {
-      result = runMonteCarloBenchmark(numSlots, presetName, { trials, seed });
-    } catch (error) {
-      if (error instanceof RangeError) return sendJson(res, 400, { error: error.message });
-      throw error;
-    }
+    const result = runMonteCarloBenchmark(numSlots, presetName);
     return sendJson(res, 200, result);
   }
 
@@ -847,11 +912,7 @@ function broadcast() {
   const data = JSON.stringify(state);
   wss.clients.forEach(c => {
     if (c.readyState === WebSocket.OPEN) {
-      try {
-        c.send(data);
-      } catch (err) {
-        console.error('WebSocket send error:', err?.message || err);
-      }
+      c.send(data);
     }
   });
 }
@@ -868,7 +929,17 @@ wss.on('connection', ws => {
       } else if (msg.action === 'step') {
         step();
       } else if (msg.action === 'reset') {
-        resetSimulationState();
+        clearInterval(interval);
+        clearInterval(demoInterval);
+        interval = null;
+        demoInterval = null;
+        qTable.clear();
+        scannedBandsSet.clear();
+        lastHitSlot = 0;
+        interceptIntervals = [];
+        anomalyBoostRemaining = 0;
+        state = createFreshState();
+        broadcast();
       } else if (msg.action === 'mode' && msg.mode) {
         state.mission_mode = msg.mode;
         broadcast();

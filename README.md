@@ -21,20 +21,12 @@ The site has six views, available from the left-hand Subsystems menu:
 
 In the Command Center, use **Start**, **Pause**, **Step**, and **Reset** to control the simulation. The mission-mode selector offers Adaptive, Discovery, Tracking, Rapid Intercept, and Intelligence. You can inject a simulated anomaly, select a band for channel details, and export telemetry as CSV or JSON.
 
-## Simulation metrics and benchmark
-
-- **Empirical Pd** is true detections divided by active band scans; **empirical Pfa** is false alarms divided by inactive band scans.
-- **Activity interception ratio** is true detections divided by active band-time cells. Emitter episode capture and mean first-detection latency are tracked separately.
-- A selected dwell advances the simulation by that many slots and counts each resulting scan opportunity.
-- The six-strategy benchmark uses 20 seeded trials by default, matched scenarios and per-slot detection randomness, and reports means with standard deviations. The API accepts optional `slots`, `trials`, and `seed` values.
-
 ## Run locally
 
 Requirements: Node.js and npm.
 
 ```powershell
 npm install
-npm test
 npm run dev
 ```
 
