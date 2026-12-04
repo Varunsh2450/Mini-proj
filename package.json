@@ -8,6 +8,7 @@
     "dev": "vite",
     "dev:offline": "node server.mjs & vite",
     "server": "node server.mjs",
+    "test": "node --test",
     "build": "vite build",
     "preview": "vite preview"
   },
