@@ -1,64 +1,54 @@
 # COGNISCAN-EW
 
-**Cognitive Adaptive Spectrum Scanning & Intelligent Interception Scheduler**
+> **Cognitive Adaptive Spectrum Scanning & Intelligent Interception Scheduler**
+> Exact 1:1 Recreation of [cogniscan-ew.onrender.com](https://cogniscan-ew.onrender.com/)
 
-COGNISCAN-EW is a browser-based research prototype for cognitive spectrum scanning. Its software simulation models 64 RF channels across 2–6 GHz and demonstrates adaptive channel selection using Bayesian belief updates, information gain, and a restless multi-armed bandit (RMAB) scheduler.
+---
 
-> **Simulation only:** The spectrum, emitters, telemetry, and scan results are generated in software. This project does not control RF hardware.
+## 🛰️ Overview
 
-## Website views
+**COGNISCAN-EW** is a cognitive electronic warfare and radar spectrum monitoring platform. Rather than blindly sweeping frequency bands, it uses a **Restless Multi-Armed Bandit (RMAB)** and **Bayesian Beta-Bernoulli** belief state to dynamically schedule the receiver's center frequency and dwell time.
 
-The site has six views, available from the left-hand Subsystems menu:
+### 🌟 All 12 Operational Tabs Included:
+1. **Command Center**: Real-time KPI deck (Pd, Pfa, Interception Ratio, Avg Intercept Slots, Explore/Exploit balance, Ground truth feed).
+2. **Spectrum Intelligence**: Interactive 64-channel spectrum heatmap, activity probability distributions, and scan waterfall.
+3. **Emitter Intelligence**: Detailed transmitter state-space models, agile hopping transition matrices, SNR, and tracking.
+4. **Cognitive Scheduler**: Multi-objective utility breakdown (Information Gain vs. Interception Probability vs. Dwell Cost).
+5. **Simulation Lab**: Multi-preset RF simulation environment (Dense Spectrum, Radar Agility, Covert Burst).
+6. **Multi-Receiver**: Coordinated dual-receiver antenna diversity scheduling.
+7. **What-If Lab**: Counterfactual evaluator ("What if we scanned Band X under different modes?").
+8. **Live Learning**: Real-time Bayesian posterior belief convergence graphs.
+9. **Benchmark Arena**: Head-to-head empirical comparison across 5 scheduling modes.
+10. **Unseen Environment**: Zero-shot generalization tests against hostile hopping breakouts.
+11. **Analytics**: Cumulative ROC curves, entropy reduction curves, and regret metrics.
+12. **Architecture & Tech**: Mathematical formulation, technology stack disclosure, and academic disclosures.
 
-| View | What it contains |
-|---|---|
-| **Command Overview** | Mission summary, live spectrum scope, mission profiles, and subsystem links |
-| **Command Center** | Detection and interception metrics, scan waterfall, active channel and scheduler rationale, 64-band attention grid, emitter profiles, and live log |
-| **Spectrum & Emitters** | Searchable, filterable channel map and emitter behavior profiles |
-| **Live Learning** | Live scan outcomes, Bayesian belief updates, and telemetry log |
-| **Benchmark Arena** | Simulation benchmarks comparing scanning strategies |
-| **About** | System architecture, algorithms, and research information |
+---
 
-In the Command Center, use **Start**, **Pause**, **Step**, and **Reset** to control the simulation. The mission-mode selector offers Adaptive, Discovery, Tracking, Rapid Intercept, and Intelligence. You can inject a simulated anomaly, select a band for channel details, and export telemetry as CSV or JSON.
+## 🚀 How to Run
 
-## Run locally
-
-Requirements: Node.js and npm.
-
-```powershell
-npm install
+### Mode 1: Live Mode (Connected to Cloud Backend)
+Runs the frontend locally while streaming live telemetry and executing actions against the cloud simulation engine:
+```bash
 npm run dev
 ```
+Open **[http://localhost:5173/](http://localhost:5173/)** in your browser.
 
-Open [http://localhost:5173](http://localhost:5173). By default, Vite uses the local simulation server on port `8000`; it starts `server.mjs` if no server is already listening there. The Vite dev server proxies API requests and the live WebSocket connection to that server.
+---
 
-To use the hosted backend instead, set `USE_REMOTE` before starting Vite:
+### Mode 2: Offline Mode (Local Simulation Engine)
+If you are presenting offline without internet access:
+```bash
+# Terminal 1: Start local backend
+npm run server
 
-```powershell
-$env:USE_REMOTE = "true"
-npm run dev
+# Terminal 2: Start frontend in offline mode
+$env:USE_LOCAL="true"; npm run dev
 ```
 
-In Bash, use `USE_REMOTE=true npm run dev`.
+---
 
-## Build and serve
-
-```powershell
-npm run build
-npm start
-```
-
-`npm start` runs the Node.js server (`server.mjs`), which serves the static site and simulation API. The server listens on port `8000` by default; set `PORT` to change it.
-
-## Technology
-
-- React 19, Vite, Tailwind CSS, and Lucide icons
-- Node.js simulation/API server
-- WebSocket telemetry at `/ws/live`
-- REST endpoints under `/api/`
-
-## Frontend entrypoint note
-
-The root [index.html](./index.html) currently loads the checked-in frontend bundle and stylesheet from `public/assets/`. It does not import `src/main.jsx`, so edits to the React files under `src/` will not affect the current website unless the entrypoint is wired to that source.
-
-For detailed architecture, algorithm notes, view guides, and API details, see [DOCUMENTATION.md](./DOCUMENTATION.md).
+## 🛠️ Tech Stack
+- **Frontend**: React 18/19, Tailwind CSS, Lucide Icons, Vite
+- **Streaming**: WebSockets (`/ws/live` streaming 64-channel telemetry)
+- **Backend / Telemetry**: FastAPI / Node.js state-machine simulator
